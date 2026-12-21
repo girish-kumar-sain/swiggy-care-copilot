@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from src.agent import run_agent
@@ -76,6 +77,12 @@ class AskResponse(BaseModel):
     answer: str
     trace: list[dict[str, Any]]
     tools_called: list[str]
+
+
+@app.get("/", include_in_schema=False)
+def root_ui() -> FileResponse:
+    """Serve the interactive local web UI for Swiggy Care Copilot."""
+    return FileResponse("static/index.html")
 
 
 @app.get("/health")
