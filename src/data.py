@@ -64,7 +64,10 @@ def clean_orders(df: pd.DataFrame) -> pd.DataFrame:
         try:
             cleaned["order_date"] = pd.to_datetime(raw_dates, format="%d-%m-%Y")
         except ValueError:
-            cleaned["order_date"] = pd.to_datetime(raw_dates, format="mixed", dayfirst=True)
+            try:
+                cleaned["order_date"] = pd.to_datetime(raw_dates, format="%Y-%m-%d")
+            except ValueError:
+                cleaned["order_date"] = pd.to_datetime(raw_dates, format="mixed", dayfirst=True)
 
     if cleaned["restaurant_rating"].isna().any():
         rating_median = float(cleaned["restaurant_rating"].median())

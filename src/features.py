@@ -37,9 +37,12 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
     else:
         raw_dates = out["order_date"].astype(str)
         try:
-            dt = pd.to_datetime(raw_dates, format="%d-%m-%Y")
+            dt = pd.to_datetime(raw_dates, format="%Y-%m-%d")
         except ValueError:
-            dt = pd.to_datetime(raw_dates, format="mixed", dayfirst=True)
+            try:
+                dt = pd.to_datetime(raw_dates, format="%d-%m-%Y")
+            except ValueError:
+                dt = pd.to_datetime(raw_dates, format="mixed", dayfirst=True)
 
     # Date-time features
     out["order_month"] = dt.dt.month.astype(int)

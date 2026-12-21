@@ -52,7 +52,7 @@ Key memory checks:
 
 ### Turn 2
 - **User**: My order ORD000266 was very late.
-- **Answer**: Order ORD000266 had a promised ETA of 30 min and actual delivery of 134 min (delay 104 min). Under late delivery compensation, you receive INR 100 wallet credit automatically within 24 hours. Refund risk is 0.6766 (high risk). [P01]
+- **Answer**: Order ORD000266 had a promised ETA of 30 min and actual delivery of 134 min (delay 104 min). Under late delivery compensation, you receive INR 100 wallet credit automatically within 24 hours. Refund risk is 0.7184 (high risk). [P01]
 - **Tools called**: `get_order_details, check_delay_compensation, predict_refund_risk`
 - **Memory component supplying answer**: `None`
 - **Buffer view**: `72 / 150` tokens (`4 / 4` turns kept; older turns dropped: **`False`**)
@@ -60,7 +60,7 @@ Key memory checks:
 
 ### Turn 3
 - **User**: Will I get any compensation for it?
-- **Answer**: Order ORD000266 had a promised ETA of 30 min and actual delivery of 134 min (delay 104 min). Under late delivery compensation, you receive INR 100 wallet credit automatically within 24 hours. Refund risk is 0.6766 (high risk). [P01]
+- **Answer**: Order ORD000266 had a promised ETA of 30 min and actual delivery of 134 min (delay 104 min). Under late delivery compensation, you receive INR 100 wallet credit automatically within 24 hours. Refund risk is 0.7184 (high risk). [P01]
 - **Tools called**: `get_order_details, check_delay_compensation, predict_refund_risk`
 - **Memory component supplying answer**: `key_facts`
 - **Buffer view**: `118 / 150` tokens (`6 / 6` turns kept; older turns dropped: **`False`**)

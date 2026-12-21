@@ -10,7 +10,7 @@ uvicorn app:app --host 127.0.0.1 --port 8000
 
 ## 2. Health Check (`GET /health`)
 
-HTTP `200` — **`1.69 ms`**
+HTTP `200` — **`1.28 ms`**
 
 ```json
 {
@@ -22,7 +22,7 @@ HTTP `200` — **`1.69 ms`**
 
 ## 3. `POST /predict-risk` (3 Requests Including 1 Rejection)
 
-### Valid High-Delay Order (ORD000266) (Call 1 — HTTP `200`, **`207.91 ms`**)
+### Valid High-Delay Order (ORD000266) (Call 1 — HTTP `200`, **`161.47 ms`**)
 
 **Request**:
 ```json
@@ -55,14 +55,14 @@ HTTP `200` — **`1.69 ms`**
 ```json
 {
   "order_id": "ORD000266",
-  "risk_probability": 0.676612,
+  "risk_probability": 0.718368,
   "threshold": 0.2,
   "high_risk": true,
   "model_version": "v2"
 }
 ```
 
-### Valid On-Time Order (ORD000002) (Call 2 — HTTP `200`, **`21.62 ms`**)
+### Valid On-Time Order (ORD000002) (Call 2 — HTTP `200`, **`19.46 ms`**)
 
 **Request**:
 ```json
@@ -95,14 +95,14 @@ HTTP `200` — **`1.69 ms`**
 ```json
 {
   "order_id": "ORD000002",
-  "risk_probability": 0.090412,
+  "risk_probability": 0.092658,
   "threshold": 0.2,
   "high_risk": false,
   "model_version": "v2"
 }
 ```
 
-### Invalid Payload Rejection (Call 3 — HTTP `422`, **`1.88 ms`**)
+### Invalid Payload Rejection (Call 3 — HTTP `422`, **`1.60 ms`**)
 
 **Request**:
 ```json
@@ -373,7 +373,7 @@ HTTP `200` — **`1.69 ms`**
 
 ## 4. `POST /triage` (3 Requests Including 1 Rejection)
 
-### Valid Late-Delivery Ticket (Call 1 — HTTP `200`, **`17.07 ms`**)
+### Valid Late-Delivery Ticket (Call 1 — HTTP `200`, **`12.01 ms`**)
 
 **Request**:
 ```json
@@ -390,7 +390,7 @@ HTTP `200` — **`1.69 ms`**
 }
 ```
 
-### Valid Payment-Failure Ticket (Call 2 — HTTP `200`, **`16.25 ms`**)
+### Valid Payment-Failure Ticket (Call 2 — HTTP `200`, **`11.46 ms`**)
 
 **Request**:
 ```json
@@ -407,7 +407,7 @@ HTTP `200` — **`1.69 ms`**
 }
 ```
 
-### Invalid Empty Ticket Rejection (Call 3 — HTTP `422`, **`1.46 ms`**)
+### Invalid Empty Ticket Rejection (Call 3 — HTTP `422`, **`1.18 ms`**)
 
 **Request**:
 ```json
@@ -439,7 +439,7 @@ HTTP `200` — **`1.69 ms`**
 
 ## 5. `POST /ask` (3 Requests Including 1 Rejection)
 
-### Valid Order-Delay Agent Query (Call 1 — HTTP `200`, **`62.36 ms`**)
+### Valid Order-Delay Agent Query (Call 1 — HTTP `200`, **`47.03 ms`**)
 
 **Request**:
 ```json
@@ -453,7 +453,7 @@ HTTP `200` — **`1.69 ms`**
 ```json
 {
   "session_id": "demo-1",
-  "answer": "Order ORD000266 had a promised ETA of 30 min and actual delivery of 134 min (delay 104 min). Under late delivery compensation, you receive INR 100 wallet credit automatically within 24 hours. Refund risk is 0.6766 (high risk). [P01]",
+  "answer": "Order ORD000266 had a promised ETA of 30 min and actual delivery of 134 min (delay 104 min). Under late delivery compensation, you receive INR 100 wallet credit automatically within 24 hours. Refund risk is 0.7184 (high risk). [P01]",
   "trace": [
     {
       "thought": "Perceived={'raw_text': 'ORD000266 was very late, what do I get?', 'order_ids_found': ['ORD000266'], 'category': 'late_delivery', 'confidence': 0.7399}. Order ID 'ORD000266' (explicit in message); calling get_order_details first to verify existence.",
@@ -489,7 +489,7 @@ HTTP `200` — **`1.69 ms`**
       "action_input": "ORD000266",
       "observation": {
         "order_id": "ORD000266",
-        "risk_probability": 0.6766,
+        "risk_probability": 0.7184,
         "threshold": 0.2,
         "high_risk": true
       }
@@ -503,7 +503,7 @@ HTTP `200` — **`1.69 ms`**
 }
 ```
 
-### Valid Policy Agent Query (Call 2 — HTTP `200`, **`51.74 ms`**)
+### Valid Policy Agent Query (Call 2 — HTTP `200`, **`24.63 ms`**)
 
 **Request**:
 ```json
@@ -551,7 +551,7 @@ HTTP `200` — **`1.69 ms`**
 }
 ```
 
-### Invalid Empty Message Rejection (Call 3 — HTTP `422`, **`2.87 ms`**)
+### Invalid Empty Message Rejection (Call 3 — HTTP `422`, **`1.67 ms`**)
 
 **Request**:
 ```json
@@ -573,10 +573,10 @@ HTTP `200` — **`1.69 ms`**
 
 | Mode | Workload | Total Time (ms) | Average Time per Order (ms) |
 | --- | --- | --- | --- |
-| Real-time (`predict_one`) | 100 sequential single-order calls | 804.89 | 8.0489 |
-| Batch (`predict_batch`) | 1 vectorized call over all 4000 orders | 35.11 | 0.0088 |
+| Real-time (`predict_one`) | 100 sequential single-order calls | 844.64 | 8.4464 |
+| Batch (`predict_batch`) | 1 vectorized call over all 4000 orders | 34.10 | 0.0085 |
 
-**Speedup factor (per order)**: Batch scoring is **`916.9x` faster per order** than single-record scoring because pandas feature creation, segment mapping, and XGBoost inference run once in a vectorized pass instead of 100 separate Python call overheads.
+**Speedup factor (per order)**: Batch scoring is **`990.7x` faster per order** than single-record scoring because pandas feature creation, segment mapping, and XGBoost inference run once in a vectorized pass instead of 100 separate Python call overheads.
 
 **Consistency verification (20 orders)**:
 - Max absolute difference between `predict_one` and **in-memory** `predict_batch`: **`0.00e+00`** (threshold `< 1e-9` — PASS).
