@@ -1,4 +1,18 @@
-"""Part B: Train, cross-validate, tune, evaluate, interpret, audit fairness, and version refund-risk models."""
+"""Part B: Train, cross-validate, tune, evaluate, interpret, audit fairness, and version refund-risk models.
+
+How I explain this file:
+This script orchestrates my entire modelling workflow:
+1. Runs K-Means segmentation (src/segments.py) and loads orders_model.csv.
+2. Makes a stratified 80/20 train/test split (random_state=42) to preserve the 10.675% refund rate.
+3. Benchmarks an always-no-refund dummy, then compares Logistic Regression, Random Forest,
+   and XGBoost using 5-fold stratified CV on the training split only.
+4. Tunes Random Forest (GridSearchCV, 27 combos) and XGBoost (RandomizedSearchCV, 20 combos)
+   using ROC AUC, and picks the champion by CV score (not test score).
+5. Evaluates decision thresholds under the INR 15 FP / INR 120 FN business cost model.
+6. Compares L2 vs L1 regularization, RF OOB score, impurity vs permutation AUC importance,
+   and city_tier fairness (Metro vs Tier-2).
+7. Saves model_v1.pkl, model_v2.pkl, model_meta.json, model_registry.md, and modelling_report.md.
+"""
 from __future__ import annotations
 
 import json
@@ -35,12 +49,14 @@ from src.data import iqr_bounds
 from src.predict import MODEL_META_PATH, MODEL_V1_PATH, MODEL_V2_PATH, prepare_model_matrix
 from src.segments import ORDERS_MODEL_PATH, run_segmentation
 
+# I fix one random seed and business cost parameters here so every run is repeatable.
 RANDOM_STATE = 42
-FP_COST_INR = 15
-FN_COST_INR = 120
+FP_COST_INR = 15   # Cost of a proactive check on an order that would not have been refunded
+FN_COST_INR = 120  # Cost of missing a refund request
 
 
 def _df_to_md(df: pd.DataFrame) -> str:
+    # I format tables directly as Markdown for docs/modelling_report.md.
     cols = [str(c) for c in df.columns]
     header = "| " + " | ".join(cols) + " |"
     sep = "| " + " | ".join(["---"] * len(cols)) + " |"
@@ -57,6 +73,7 @@ def _df_to_md(df: pd.DataFrame) -> str:
 
 
 def _binary_metrics(y_true: np.ndarray, y_prob: np.ndarray, threshold: float = 0.5) -> dict[str, Any]:
+    # I turn predicted probabilities into binary flags at `threshold` and compute all metrics together.
     y_pred = (y_prob >= threshold).astype(int)
     tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
     return {
@@ -86,10 +103,11 @@ def run_training() -> dict[str, Any]:
     os.makedirs("models", exist_ok=True)
     os.makedirs("docs", exist_ok=True)
 
-    # 1. Run segmentation (Part B task 1)
+    # 1. Run K-Means customer segmentation and build the numeric feature matrix.
     seg_res = run_segmentation(chosen_k=3, random_state=RANDOM_STATE)
     orders_model = pd.read_csv(ORDERS_MODEL_PATH)
     clean_orders = pd.read_csv(os.path.join("data", "processed", "orders_clean.csv"))
+    # I record the IQR fences from orders_clean.csv so API payloads omitting is_high_value_order can compute it.
     _, _, _, lo_fence, hi_fence = iqr_bounds(clean_orders["order_value_inr"])
 
     y = orders_model["refund_requested"].astype(int).to_numpy()
@@ -97,7 +115,7 @@ def run_training() -> dict[str, Any]:
     X_full = prepare_model_matrix(orders_model, segment_ids=segment_ids)
     feature_columns = list(X_full.columns)
 
-    # 2. Stratified 80/20 split
+    # 2. Stratified 80/20 split so both train and test keep the ~10.7% refund rate.
     X_train, X_test, y_train, y_test = train_test_split(
         X_full, y, test_size=0.20, stratify=y, random_state=RANDOM_STATE
     )
@@ -106,19 +124,22 @@ def run_training() -> dict[str, Any]:
     test_pos = int(y_test.sum())
     test_neg = int(len(y_test) - test_pos)
 
+    # I use the exact same 5 stratified folds for all baselines and hyperparameter searches.
     cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
 
-    # 3. Always-no-refund baseline
+    # 3. Always-no-refund dummy baseline (shows why accuracy alone is misleading on imbalanced data).
     dummy_preds = np.zeros_like(y_test)
     dummy_acc = float(accuracy_score(y_test, dummy_preds))
 
-    # 4. Untuned baselines: Logistic Regression, Random Forest, XGBoost
+    # 4. Untuned baseline models.
+    # For Logistic Regression, I put StandardScaler inside a Pipeline so each CV fold fits its own scaler.
     lr_pipe = Pipeline(
         [
             ("scaler", StandardScaler()),
             ("model", LogisticRegression(max_iter=2000, random_state=RANDOM_STATE)),
         ]
     )
+    # Random Forest uses oob_score=True so I get a free out-of-bag accuracy check.
     rf_pipe = Pipeline(
         [
             (
@@ -159,10 +180,12 @@ def run_training() -> dict[str, Any]:
     lr_test_metrics: dict[str, Any] | None = None
 
     for name, pipe in baselines:
+        # I measure 5-fold CV ROC AUC strictly on X_train/y_train.
         cv_scores = cross_val_score(pipe, X_train, y_train, cv=cv, scoring="roc_auc", n_jobs=-1)
         pipe.fit(X_train, y_train)
         fitted_baselines[name] = pipe
 
+        # Comparing train ROC AUC against CV ROC AUC reveals overfitting (train-minus-CV gap).
         train_prob = pipe.predict_proba(X_train)[:, 1]
         test_prob = pipe.predict_proba(X_test)[:, 1]
         train_auc = float(roc_auc_score(y_train, train_prob))
@@ -187,17 +210,18 @@ def run_training() -> dict[str, Any]:
         )
 
     baseline_df = pd.DataFrame(baseline_rows)
+    # I pick the best untuned baseline by CV ROC AUC to save as model_v1.pkl.
     best_untuned_row = baseline_df.sort_values("cv_roc_auc_mean", ascending=False).iloc[0]
     best_untuned_name = str(best_untuned_row["model"])
     best_untuned_pipe = fitted_baselines[best_untuned_name]
 
-    # 5. Hyperparameter Tuning (RF GridSearchCV vs XGB RandomizedSearchCV)
+    # 5. Hyperparameter tuning: exhaustive GridSearchCV for RF (3x3x3 = 27 combos).
     rf_param_grid = {
         "model__n_estimators": [100, 200, 300],
         "model__max_depth": [4, 6, 10],
         "model__min_samples_leaf": [2, 5, 10],
     }
-    rf_grid_combos = 3 * 3 * 3  # 27 combinations
+    rf_grid_combos = 3 * 3 * 3
     rf_search = GridSearchCV(
         Pipeline(
             [
@@ -220,6 +244,7 @@ def run_training() -> dict[str, Any]:
         y_test, rf_search.best_estimator_.predict_proba(X_test)[:, 1], threshold=0.5
     )
 
+    # RandomizedSearchCV samples 20 random combinations for XGBoost (faster than a full 6-D grid).
     xgb_param_dist = {
         "model__n_estimators": [100, 150, 200, 300],
         "model__max_depth": [2, 3, 4, 5, 6],
@@ -255,7 +280,7 @@ def run_training() -> dict[str, Any]:
         y_test, xgb_search.best_estimator_.predict_proba(X_test)[:, 1], threshold=0.5
     )
 
-    # Also compare tuned RF, tuned XGB, and untuned LR by CV ROC AUC to pick champion
+    # I pick the final champion strictly by CV ROC AUC (never by peeking at test metrics).
     lr_cv_score = float(baseline_df.loc[baseline_df["model"] == "Logistic Regression", "cv_roc_auc_mean"].iloc[0])
     candidates = [
         ("Tuned Random Forest", float(rf_search.best_score_), rf_search.best_estimator_, rf_tuned_metrics),
@@ -266,7 +291,7 @@ def run_training() -> dict[str, Any]:
         candidates, key=lambda x: x[1], reverse=True
     )[0]
 
-    # 6. Decision threshold with cost (on test set, explicitly noted as limitation)
+    # 6. Decision threshold with business cost (explicitly acknowledged as test-set selection per brief).
     champ_test_prob = champion_pipe.predict_proba(X_test)[:, 1]
     threshold_rows = []
     for thr in [0.2, 0.3, 0.4, 0.5]:
@@ -289,7 +314,8 @@ def run_training() -> dict[str, Any]:
     best_thr_row = threshold_df.sort_values("total_cost_inr", ascending=True).iloc[0]
     chosen_threshold = float(best_thr_row["threshold"])
 
-    # 7. Regularization: L2 vs L1 logistic regression (comparable alpha=10.0, i.e. C=0.1)
+    # 7. Regularization comparison: L2 (l1_ratio=0.0, lbfgs) vs L1 (l1_ratio=1.0, liblinear).
+    # In scikit-learn 1.10.0, alpha = 1 / C (so C=0.1 corresponds to alpha=10.0).
     reg_C = 0.1
     reg_alpha = 1.0 / reg_C
     l2_pipe = Pipeline(
@@ -311,6 +337,7 @@ def run_training() -> dict[str, Any]:
     l2_coefs = l2_pipe.named_steps["model"].coef_[0]
     l2_zero_count = int(np.sum(l2_coefs == 0.0))
 
+    # L1 shrinks weak feature weights all the way to exactly 0, acting as feature selection.
     l1_pipe = Pipeline(
         [
             ("scaler", StandardScaler()),
@@ -332,7 +359,7 @@ def run_training() -> dict[str, Any]:
     l1_zero_count = int(np.sum(l1_zero_mask))
     l1_removed_features = [f for f, is_zero in zip(feature_columns, l1_zero_mask) if is_zero]
 
-    # 8. Random forest OOB score, top-10 impurity importance, and test-set permutation importance
+    # 8. Interpretability: RF out-of-bag score, top-10 impurity importance, and test permutation AUC.
     rf_model = fitted_baselines["Random Forest"].named_steps["model"]
     rf_oob_score = float(rf_model.oob_score_)
     importances = rf_model.feature_importances_
@@ -344,6 +371,8 @@ def run_training() -> dict[str, Any]:
     )
     top10_names = imp_df["feature"].tolist()
 
+    # I use scoring="roc_auc" because accuracy barely moves on a 10.7% imbalanced target.
+    # Permutation importance is for reporting only — I do not select features from the test set.
     perm = permutation_importance(
         fitted_baselines["Random Forest"],
         X_test,
@@ -370,7 +399,7 @@ def run_training() -> dict[str, Any]:
         r["feature"] for _, r in perm_df.iterrows() if r["perm_auc_mean"] <= 0.002
     ]
 
-    # 9. Fairness check on test set for city_tier (Metro vs Tier-2) at chosen_threshold
+    # 9. Fairness check on city_tier (Metro vs Tier-2) using the champion at chosen_threshold.
     is_metro = X_test["city_tier_Metro"].to_numpy() == 1
     is_tier2 = X_test["city_tier_Tier-2"].to_numpy() == 1
     champ_test_pred = (champ_test_prob >= chosen_threshold).astype(int)
@@ -396,11 +425,12 @@ def run_training() -> dict[str, Any]:
             }
         )
     fairness_df = pd.DataFrame(fairness_rows)
+    # Absolute gaps measure demographic parity (predicted_risky_rate) and equalized odds (recall/precision).
     dp_gap = abs(float(fairness_df.loc[0, "predicted_risky_rate"] - fairness_df.loc[1, "predicted_risky_rate"]))
     rec_gap = abs(float(fairness_df.loc[0, "recall"] - fairness_df.loc[1, "recall"]))
     prec_gap = abs(float(fairness_df.loc[0, "precision"] - fairness_df.loc[1, "precision"]))
 
-    # 10. Save models and metadata
+    # 10. Save serialized v1/v2 model pipelines and metadata JSON.
     joblib.dump(best_untuned_pipe, MODEL_V1_PATH)
     joblib.dump(champion_pipe, MODEL_V2_PATH)
 
@@ -418,11 +448,10 @@ def run_training() -> dict[str, Any]:
     with open(MODEL_META_PATH, "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
 
-    # Compute champion metrics at chosen_threshold for registry note + default 0.5
     champ_test_at_thr = _binary_metrics(y_test, champ_test_prob, threshold=chosen_threshold)
     today_str = date.today().isoformat()
 
-    # Format v1/v2 params
+    # I build clean hyperparameter strings for models/model_registry.md.
     v1_est = best_untuned_pipe.named_steps["model"]
     if best_untuned_name == "Logistic Regression":
         v1_params = f"alpha={v1_est.alpha}, l1_ratio={v1_est.l1_ratio}, solver=lbfgs, max_iter={v1_est.max_iter}"
@@ -458,7 +487,6 @@ Notes:
     with open(os.path.join("models", "model_registry.md"), "w", encoding="utf-8") as f:
         f.write(registry_md)
 
-    # Gap commentary per baseline model
     gap_lines = []
     for _, row in baseline_df.iterrows():
         gap = float(row["train_minus_cv_gap"])
@@ -473,7 +501,6 @@ Notes:
             f"(gap = `{gap:.4f}`), which {verdict}."
         )
 
-    # Write docs/modelling_report.md
     k_eval_df = seg_res["k_eval"]
     profile_df = seg_res["profile"][
         [
@@ -623,4 +650,5 @@ Cost model: **False Positive = INR {FP_COST_INR}** (proactive check on a non-ref
 
 
 if __name__ == "__main__":
+    # Running `python -m src.train` executes segmentation + training + reports + model saving.
     run_training()

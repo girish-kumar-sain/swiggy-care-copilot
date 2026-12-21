@@ -1,4 +1,14 @@
-"""Part E: Four plain Python agent tools wrapping data, policy P01, refund-risk model, and RAG."""
+"""Part E: Four plain Python agent tools wrapping data, policy P01, refund-risk model, and RAG.
+
+How I explain this file:
+Every action my care agent can take lives here as a plain Python function returning a dict:
+1. get_order_details(order_id)        -> looks up an order in orders_clean.csv (Part A)
+2. check_delay_compensation(order_id) -> applies Policy P01 strictly (30m=50, 60m=100 INR)
+3. predict_refund_risk(order_id)      -> scores refund risk with model_v2.pkl (Part B)
+4. search_policy(query)               -> retrieves top-3 handbook policies (Part D)
+For malformed IDs (not ORD + 6 digits) or unknown IDs, I return {"error": ...} instead of raising
+so the agent can handle errors gracefully and refuse politely.
+"""
 from __future__ import annotations
 
 import os
@@ -11,8 +21,10 @@ from src.data import CLEAN_ORDERS_PATH
 from src.predict import RISK_THRESHOLD, predict_one
 from src.rag import retrieve
 
+# I enforce the strict order ID pattern: "ORD" followed by exactly 6 digits.
 ORDER_ID_RE = re.compile(r"^ORD\d{6}$")
 
+# I cache orders_clean.csv in memory so repeated tool calls do not re-read disk.
 _ORDERS_DF_CACHE: pd.DataFrame | None = None
 
 
@@ -26,6 +38,7 @@ def _load_orders_clean() -> pd.DataFrame:
 
 
 def _validate_order_id(order_id: str) -> str | None:
+    # I return an error message string when invalid, or None when valid.
     if not isinstance(order_id, str):
         return "Order ID must be a string."
     cleaned = order_id.strip().upper()
@@ -35,6 +48,7 @@ def _validate_order_id(order_id: str) -> str | None:
 
 
 def _fetch_order_row(order_id: str) -> tuple[dict[str, Any] | None, str | None]:
+    # Shared helper: validate format first, then look up the normalized ID in orders_clean.csv.
     err = _validate_order_id(order_id)
     if err:
         return None, err
@@ -78,6 +92,7 @@ def check_delay_compensation(order_id: str) -> dict[str, Any]:
     if "error" in details:
         return details
     delay = int(details["delay_min"])
+    # I check the >= 60 tier BEFORE >= 30 so 60+ min orders receive INR 100 instead of INR 50.
     if delay >= 60:
         amount = 100
     elif delay >= 30:
@@ -102,6 +117,7 @@ def predict_refund_risk(order_id: str) -> dict[str, Any]:
     row, err = _fetch_order_row(order_id)
     if err or row is None:
         return {"error": err or "Order lookup failed."}
+    # I drop the target column before calling predict_one so inference matches real production inputs.
     order_dict = {k: v for k, v in row.items() if k != "refund_requested"}
     prob = float(predict_one(order_dict, version="v2"))
     return {

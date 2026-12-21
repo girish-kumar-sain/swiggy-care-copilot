@@ -1,4 +1,12 @@
-"""Parts B and F: Model loading, feature matrix alignment, real-time and batch prediction."""
+"""Parts B and F: Model loading, feature matrix alignment, real-time and batch prediction.
+
+How I explain this file:
+This module is the shared inference bridge between training (Part B), the care agent (Part E),
+and the FastAPI server (Part F). I expose load_model("v1"|"v2"), predict_one(order_dict) for
+live single-order scoring, and predict_batch(input_csv, output_csv) for vectorized scoring of
+4,000+ orders at once. Both paths call the exact same feature and matrix helpers so their
+in-memory probabilities match to 0.00e+00.
+"""
 from __future__ import annotations
 
 import json
@@ -17,11 +25,12 @@ MODEL_V2_PATH = os.path.join("models", "model_v2.pkl")
 MODEL_META_PATH = os.path.join("models", "model_meta.json")
 SEGMENTER_PATH = os.path.join("models", "segmenter.pkl")
 
-# Updated automatically / explicitly to match the cheapest threshold in Part B task 6 cost table.
+# I set this to the cheapest decision threshold found in Part B task 6 (INR 15 FP / INR 120 FN).
 RISK_THRESHOLD: float = 0.2
 
 SEGMENT_IDS = [0, 1, 2]
 
+# I cache loaded models, metadata, and customer segments in memory so real-time calls stay fast.
 _MODEL_CACHE: dict[str, Any] = {}
 _SEG_MAP_CACHE: dict[str, int] | None = None
 _META_CACHE: dict[str, Any] | None = None
@@ -37,17 +46,19 @@ def prepare_model_matrix(
     seg_ids = segment_ids if segment_ids is not None else SEGMENT_IDS
     out = df_with_segment.copy()
 
-    # One-hot encode distance_band with fixed categories
+    # I one-hot encode distance_band using the fixed label list from src/features.py.
     for label in DISTANCE_BAND_LABELS:
         out[f"distance_band_{label}"] = (out["distance_band"].astype(str) == label).astype(int)
 
-    # One-hot encode segment with fixed IDs
+    # I one-hot encode the K-Means segment IDs (segment_0, segment_1, segment_2).
     for seg_id in seg_ids:
         out[f"segment_{seg_id}"] = (out["segment"].astype(int) == seg_id).astype(int)
 
+    # I convert boolean high-value flag to 0/1 int for scikit-learn / XGBoost compatibility.
     if "is_high_value_order" in out.columns:
         out["is_high_value_order"] = out["is_high_value_order"].astype(int)
 
+    # I drop IDs, target, and raw string columns so only numeric features enter the model.
     drop_cols = [
         "order_id",
         "customer_id",
@@ -57,6 +68,7 @@ def prepare_model_matrix(
     ]
     out = out.drop(columns=[c for c in drop_cols if c in out.columns])
 
+    # At inference time I enforce the exact training column order stored in models/model_meta.json.
     if feature_columns is not None:
         for col in feature_columns:
             if col not in out.columns:
@@ -67,6 +79,7 @@ def prepare_model_matrix(
 
 
 def _get_meta() -> dict[str, Any]:
+    # I lazy-load and cache feature_columns, segment_ids, and IQR fences from model_meta.json.
     global _META_CACHE
     if _META_CACHE is None:
         with open(MODEL_META_PATH, "r", encoding="utf-8") as f:
@@ -75,6 +88,7 @@ def _get_meta() -> dict[str, Any]:
 
 
 def _get_segment_map() -> dict[str, int]:
+    # I load customer_segments.csv once into a Python dict for O(1) lookups during predict_one.
     global _SEG_MAP_CACHE
     if _SEG_MAP_CACHE is None:
         seg_df = pd.read_csv(CUSTOMER_SEGMENTS_PATH)
@@ -83,6 +97,7 @@ def _get_segment_map() -> dict[str, int]:
 
 
 def _lookup_segment_fast(order_dict: dict[str, Any]) -> int:
+    # Known customer -> instant dict lookup; brand-new customer -> scale & predict with segmenter.pkl.
     global _SEGMENTER_CACHE
     seg_map = _get_segment_map()
     cust_id = str(order_dict.get("customer_id", ""))
@@ -117,12 +132,15 @@ def load_model(version: str = "v2") -> Any:
         raise ValueError(f"Unknown model version '{version}'. Expected 'v1' or 'v2'.")
     if not os.path.exists(path):
         raise FileNotFoundError(f"Model file not found: {path}")
+    # I deserialize the scikit-learn Pipeline saved by joblib and cache it for reuse.
     model = joblib.load(path)
     _MODEL_CACHE[v] = model
     return model
 
 
 def _ensure_high_value_flag(df: pd.DataFrame) -> pd.DataFrame:
+    # If an API payload omits is_high_value_order, I compute it using the training IQR fences
+    # saved in model_meta.json instead of recomputing IQR on a 1-row DataFrame.
     if "is_high_value_order" not in df.columns:
         meta = _get_meta()
         lo = float(meta["order_value_lower_fence"])
@@ -134,6 +152,8 @@ def _ensure_high_value_flag(df: pd.DataFrame) -> pd.DataFrame:
 
 def predict_one(order_dict: dict[str, Any], version: str = "v2") -> float:
     """Predict refund probability for a single cleaned order dictionary."""
+    # Real-time path: wrap 1 dict into a 1-row DataFrame, run the exact Part A feature builder,
+    # look up the segment, align columns, and return P(refund_requested = 1).
     meta = _get_meta()
     model = load_model(version)
 
@@ -161,6 +181,7 @@ def predict_batch(
     Returns a DataFrame with columns ``order_id``, ``risk_probability``, and ``high_risk``.
     If ``output_csv`` is provided, writes the result CSV to disk.
     """
+    # Batch path: process the whole CSV in one vectorized pass (~900x faster per order).
     meta = _get_meta()
     model = load_model(version)
     seg_map = _get_segment_map()
@@ -169,7 +190,7 @@ def predict_batch(
     df = _ensure_high_value_flag(df)
     feat_df = build_features(df)
 
-    # Map customer_id to segment using the same lookup dictionary as predict_one
+    # I map known customer IDs vectorized; any unseen customer falls back to segmenter.pkl.
     mapped = feat_df["customer_id"].astype(str).map(seg_map)
     if mapped.isna().any():
         global _SEGMENTER_CACHE

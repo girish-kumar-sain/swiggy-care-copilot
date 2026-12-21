@@ -1,4 +1,11 @@
-"""Part A: Data loading, auditing, EDA helpers, and cleaning for orders and tickets."""
+"""Part A: Data loading, auditing, EDA helpers, and cleaning for orders and tickets.
+
+How I explain this file:
+This is the entry point of my data pipeline. I keep raw files untouched under data/raw/,
+audit them for duplicates/missing values/skew, clean them into a strict 4,000-row table
+(orders_clean.csv), and automatically write docs/data_audit.md and docs/eda_findings.md
+directly from my computed numbers so nothing is ever copied by hand.
+"""
 from __future__ import annotations
 
 import os
@@ -7,6 +14,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+# I centralize my file paths here so every other module can import the exact same locations.
 RAW_ORDERS_PATH = os.path.join("data", "raw", "orders.csv")
 RAW_TICKETS_PATH = os.path.join("data", "raw", "tickets.csv")
 CLEAN_ORDERS_PATH = os.path.join("data", "processed", "orders_clean.csv")
@@ -14,16 +22,20 @@ CLEAN_ORDERS_PATH = os.path.join("data", "processed", "orders_clean.csv")
 
 def read_orders(path: str = RAW_ORDERS_PATH) -> pd.DataFrame:
     """Load orders CSV into a DataFrame."""
+    # I wrap pd.read_csv so callers do not need to repeat the default raw path.
     return pd.read_csv(path)
 
 
 def read_tickets(path: str = RAW_TICKETS_PATH) -> pd.DataFrame:
     """Load tickets CSV into a DataFrame."""
+    # I load the 900 synthetic customer-care tickets using the same helper pattern.
     return pd.read_csv(path)
 
 
 def audit_orders(df: pd.DataFrame) -> dict[str, Any]:
     """Return structural and quality audit metrics for an orders DataFrame."""
+    # I bundle shape, column types, missing counts, exact duplicate count, and numeric summary
+    # into one dictionary so I can reuse them in both console output and docs/data_audit.md.
     return {
         "shape": df.shape,
         "dtypes": df.dtypes.astype(str).to_dict(),
@@ -35,10 +47,14 @@ def audit_orders(df: pd.DataFrame) -> dict[str, Any]:
 
 def iqr_bounds(series: pd.Series) -> tuple[float, float, float, float, float]:
     """Return (Q1, Q3, IQR, lower_fence, upper_fence) using the 1.5 x IQR rule."""
+    # I drop missing values first so quantiles reflect only real observations.
     clean = series.dropna()
+    # I compute the 25th percentile (Q1) and 75th percentile (Q3).
     q1 = float(clean.quantile(0.25))
     q3 = float(clean.quantile(0.75))
+    # I calculate the interquartile range (middle 50% spread).
     iqr = q3 - q1
+    # Any value outside [Q1 - 1.5*IQR, Q3 + 1.5*IQR] is flagged as an outlier by Tukey's rule.
     lower = q1 - 1.5 * iqr
     upper = q3 + 1.5 * iqr
     return q1, q3, iqr, lower, upper
@@ -55,8 +71,13 @@ def clean_orders(df: pd.DataFrame) -> pd.DataFrame:
     4. Flag ``order_value_inr`` outliers using the 1.5 x IQR rule in boolean column
        ``is_high_value_order`` without deleting them.
     """
+    # Step 1: I remove exact duplicate rows (keep="first") and reset row indices cleanly.
+    # I also call .copy() so I never mutate the caller's DataFrame.
     cleaned = df.drop_duplicates(keep="first").copy().reset_index(drop=True)
 
+    # Step 2: I convert order_date into a real datetime object.
+    # If it is already datetime64, I keep it; otherwise I try DD-MM-YYYY (raw CSV format),
+    # then YYYY-MM-DD (processed CSV / API format) so day and month never get swapped.
     if pd.api.types.is_datetime64_any_dtype(cleaned["order_date"]):
         cleaned["order_date"] = pd.to_datetime(cleaned["order_date"])
     else:
@@ -69,14 +90,20 @@ def clean_orders(df: pd.DataFrame) -> pd.DataFrame:
             except ValueError:
                 cleaned["order_date"] = pd.to_datetime(raw_dates, format="mixed", dayfirst=True)
 
+    # Step 3a: I fill missing restaurant ratings with the median (4.1) because ratings are
+    # bounded [2.5, 5.0] and slightly skewed; the median stays on a valid rating value.
     if cleaned["restaurant_rating"].isna().any():
         rating_median = float(cleaned["restaurant_rating"].median())
         cleaned["restaurant_rating"] = cleaned["restaurant_rating"].fillna(rating_median)
 
+    # Step 3b: I fill missing customer ages with the median (41.0) so tail values do not pull
+    # imputed ages away from a typical customer.
     if cleaned["customer_age"].isna().any():
         age_median = float(cleaned["customer_age"].median())
         cleaned["customer_age"] = cleaned["customer_age"].fillna(age_median)
 
+    # Step 4: I flag order_value_inr outliers using 1.5 x IQR instead of deleting them.
+    # Deleting high-value orders would throw away real expensive baskets that carry refund risk.
     _, _, _, lower_fence, upper_fence = iqr_bounds(cleaned["order_value_inr"])
     cleaned["is_high_value_order"] = (
         (cleaned["order_value_inr"] < lower_fence) | (cleaned["order_value_inr"] > upper_fence)
@@ -87,6 +114,7 @@ def clean_orders(df: pd.DataFrame) -> pd.DataFrame:
 
 def compute_eda_summary(df: pd.DataFrame) -> dict[str, Any]:
     """Compute EDA metrics (five-number summaries, IQR outliers, correlations, refund rates)."""
+    # These are the four numeric columns the brief asks me to summarize and check for outliers.
     target_cols = [
         "order_value_inr",
         "delivery_distance_km",
@@ -99,6 +127,7 @@ def compute_eda_summary(df: pd.DataFrame) -> dict[str, Any]:
 
     for col in target_cols:
         s = df[col].dropna()
+        # I reuse my iqr_bounds helper so outlier counts match the cleaning rule exactly.
         q1, q3, iqr, lo, hi = iqr_bounds(s)
         five_num[col] = {
             "min": float(s.min()),
@@ -107,6 +136,7 @@ def compute_eda_summary(df: pd.DataFrame) -> dict[str, Any]:
             "q3": q3,
             "max": float(s.max()),
         }
+        # I count values below the lower fence and above the upper fence separately.
         below = int((s < lo).sum())
         above = int((s > hi).sum())
         outliers[col] = {
@@ -119,8 +149,11 @@ def compute_eda_summary(df: pd.DataFrame) -> dict[str, Any]:
             "above_count": above,
             "total_outliers": below + above,
         }
+        # Skewness tells me which column has the longest asymmetric tail (order_value_inr).
         skewness[col] = float(s.skew())
 
+    # I compute Pearson correlation of every numeric feature with refund_requested,
+    # drop the target's self-correlation (1.0), and sort by absolute magnitude.
     numeric_df = df.select_dtypes(include=[np.number])
     corr_series = (
         numeric_df.corr()["refund_requested"]
@@ -134,6 +167,7 @@ def compute_eda_summary(df: pd.DataFrame) -> dict[str, Any]:
         )
     )
 
+    # I aggregate refund rates (%) across city_tier, payment_mode, and weather using groupby.
     refund_rates = {}
     for group_col in ["city_tier", "payment_mode", "weather"]:
         grp = (
@@ -153,6 +187,7 @@ def compute_eda_summary(df: pd.DataFrame) -> dict[str, Any]:
 
 
 def _df_to_markdown(df: pd.DataFrame) -> str:
+    # I format DataFrames into Markdown tables myself so I do not need an extra dependency like tabulate.
     cols = [str(c) for c in df.columns]
     header = "| " + " | ".join(cols) + " |"
     sep = "| " + " | ".join(["---"] * len(cols)) + " |"
@@ -170,27 +205,30 @@ def _df_to_markdown(df: pd.DataFrame) -> str:
 
 def run_part_a_data() -> None:
     """Run raw audit, EDA, cleaning, and save processed CSVs and Markdown reports."""
+    # I ensure output folders exist before writing files.
     os.makedirs(os.path.dirname(CLEAN_ORDERS_PATH), exist_ok=True)
     os.makedirs("docs", exist_ok=True)
 
+    # I load the raw data, run my audit, and create the cleaned 4,000-row table.
     raw_df = read_orders(RAW_ORDERS_PATH)
     audit = audit_orders(raw_df)
     clean_df = clean_orders(raw_df)
 
+    # I assert the Part A contract right away so bad data can never flow into Parts B–F.
     assert len(clean_df) == 4000, f"Expected 4000 clean rows, got {len(clean_df)}"
     assert int(clean_df.isna().sum().sum()) == 0, "Clean data must have zero missing values"
     assert clean_df["order_id"].nunique() == 4000, "order_id must be unique after cleaning"
 
     clean_df.to_csv(CLEAN_ORDERS_PATH, index=False)
 
-    # Stats on cleaned data for audit justifications
+    # I compute the exact deduplicated stats used to justify my cleaning choices in the audit report.
     dedup_raw = raw_df.drop_duplicates(keep="first")
     rating_median = float(dedup_raw["restaurant_rating"].median())
     age_median = float(dedup_raw["customer_age"].median())
     q1_v, q3_v, iqr_v, lo_v, hi_v = iqr_bounds(dedup_raw["order_value_inr"])
     flagged_count = int(clean_df["is_high_value_order"].sum())
 
-    # Also build features so audit covers feature engineering facts too
+    # I immediately build engineered features here so docs/data_audit.md reports verified shapes.
     from src.features import (
         DISTANCE_BAND_EDGES,
         DISTANCE_BAND_LABELS,
@@ -202,7 +240,7 @@ def run_part_a_data() -> None:
     feat_path = os.path.join("data", "processed", "orders_features.csv")
     feat_df.to_csv(feat_path, index=False)
 
-    # Build docs/data_audit.md
+    # I assemble per-column schema/missing counts and raw numeric summary for the audit report.
     schema_rows = [
         {"column": col, "dtype": audit["dtypes"][col], "raw_missing": int(audit["missing_counts"][col]),
          "dedup_missing": int(dedup_raw[col].isna().sum())}
@@ -213,8 +251,10 @@ def run_part_a_data() -> None:
     unique_customers = int(clean_df["customer_id"].nunique())
     refund_count = int(clean_df["refund_requested"].sum())
     refund_pct = refund_count / len(clean_df) * 100
+    # I also check a synthetic policy anomaly: COD orders exceeding the P06 cap of 2,000 INR.
     cod_over_2000 = int(((clean_df["payment_mode"] == "Cash on Delivery") & (clean_df["order_value_inr"] > 2000)).sum())
 
+    # I write docs/data_audit.md directly from my computed variables so every number is exact.
     audit_md = f"""# Data Audit — Swiggy Care Copilot
 
 ## Raw Orders Overview
@@ -262,7 +302,7 @@ def run_part_a_data() -> None:
     with open(os.path.join("docs", "data_audit.md"), "w", encoding="utf-8") as f:
         f.write(audit_md)
 
-    # Build docs/eda_findings.md (computed on cleaned 4,000-row orders)
+    # I now run EDA on the cleaned 4,000 rows and save docs/eda_findings.md.
     eda = compute_eda_summary(clean_df)
     five_rows = [
         {"column": col, **eda["five_num"][col], "skewness": eda["skewness"][col]}
@@ -328,4 +368,5 @@ Notice that `actual_delivery_min` has the strongest positive linear correlation 
 
 
 if __name__ == "__main__":
+    # When I run `python -m src.data`, I execute the entire Part A audit + clean + EDA pipeline.
     run_part_a_data()

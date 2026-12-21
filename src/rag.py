@@ -1,4 +1,12 @@
-"""Part D: Policy handbook chunking, cosine similarity, persistent vector store, and retrieval."""
+"""Part D: Policy handbook chunking, cosine similarity, persistent vector store, and retrieval.
+
+How I explain this file:
+Instead of letting an assistant guess Swiggy policies, I index data/raw/policies.md into
+searchable chunks with 384-dim MiniLM embeddings. I compare section-based chunking (12 intact
+policies P01–P12) against naive 200-character slicing (15 fragmented chunks), verify my own
+cosine_sim() math against scikit-learn (max diff 2.38e-07), persist the vector store to JSON
+(no vector DB needed), and benchmark semantic retrieval against a keyword-overlap baseline.
+"""
 from __future__ import annotations
 
 import json
@@ -17,6 +25,7 @@ POLICIES_PATH = os.path.join("data", "raw", "policies.md")
 STORE_PATH = os.path.join("data", "processed", "policy_store.json")
 FIXED_CHUNK_SIZE = 200
 
+# I cache policy_store.json in memory so repeated /ask queries do not re-read disk.
 _STORE_CACHE: list[dict[str, Any]] | None = None
 
 
@@ -30,10 +39,12 @@ def chunk_by_section(text: str | None = None) -> list[dict[str, str]]:
     """Split handbook into one chunk per policy section (P01..P12), keeping policy ID."""
     if text is None:
         text = load_policies_text()
+    # I use a positive lookahead so each split keeps its `## P01` header attached to its body.
     pattern = re.compile(r"(?=^##\s+(P\d{2})\b)", re.MULTILINE)
     parts = [p.strip() for p in pattern.split(text) if p.strip()]
     chunks: list[dict[str, str]] = []
     for part in parts:
+        # I skip the top `# Care Policy Handbook` title and only keep real P01..P12 sections.
         m = re.match(r"^##\s+(P\d{2})\s*-\s*(.+)", part)
         if not m:
             continue
@@ -44,6 +55,7 @@ def chunk_by_section(text: str | None = None) -> list[dict[str, str]]:
 
 def chunk_fixed_size(text: str | None = None, size: int = FIXED_CHUNK_SIZE) -> list[dict[str, Any]]:
     """Split full handbook text into consecutive fixed-size chunks of ``size`` characters."""
+    # This naive baseline blindly slices every 200 characters, demonstrating why mid-word splits hurt meaning.
     if text is None:
         text = load_policies_text()
     chunks: list[dict[str, Any]] = []
@@ -62,6 +74,7 @@ def chunk_fixed_size(text: str | None = None, size: int = FIXED_CHUNK_SIZE) -> l
 
 def cosine_sim(a: np.ndarray | list[float], b: np.ndarray | list[float]) -> float:
     """Compute cosine similarity between two 1D vectors using dot product and L2 norms."""
+    # Cosine similarity = (a · b) / (||a|| * ||b||), returning 0.0 safely for zero-length vectors.
     va = np.asarray(a, dtype=np.float64)
     vb = np.asarray(b, dtype=np.float64)
     denom = float(np.linalg.norm(va) * np.linalg.norm(vb))
@@ -77,6 +90,7 @@ def build_and_save_store(path: str = STORE_PATH) -> list[dict[str, Any]]:
     embs = encode_texts([c["text"] for c in chunks])
     assert embs.shape == (12, 384)
 
+    # Each stored entry keeps its ID, policy ID, raw text, and 384-float embedding vector.
     store: list[dict[str, Any]] = []
     for c, vec in zip(chunks, embs):
         store.append(
@@ -118,6 +132,7 @@ def retrieve(
 ) -> list[dict[str, Any]]:
     """Embed query with all-MiniLM-L6-v2 and return top-k chunks sorted by descending cosine similarity."""
     active_store = store if store is not None else load_store()
+    # I embed the query with the exact same MiniLM model used to build the policy vectors.
     q_vec = encode_texts([query])[0]
     scored: list[dict[str, Any]] = []
     for entry in active_store:
@@ -130,6 +145,7 @@ def retrieve(
                 "score": float(sim),
             }
         )
+    # I sort highest similarity first and return only the top k results.
     scored.sort(key=lambda item: item["score"], reverse=True)
     return scored[:k]
 
@@ -140,6 +156,7 @@ def keyword_retrieve(
     chunks: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Baseline retriever scoring chunks by count of overlapping non-stopword query words."""
+    # This simple baseline proves why semantic embeddings beat literal word matching on paraphrased queries.
     active = chunks if chunks is not None else chunk_by_section()
     q_words = [
         w for w in re.findall(r"[a-z0-9]+", query.lower()) if w not in ENGLISH_STOP_WORDS
@@ -162,6 +179,7 @@ def keyword_retrieve(
 
 def _policy_spans(full_text: str) -> dict[str, tuple[int, int]]:
     """Return character (start, end) spans of each P01..P12 section in the raw handbook."""
+    # I map each policy's character range so I can check whether a 200-char chunk overlaps the right policy.
     matches = list(re.finditer(r"^##\s+(P\d{2})\b", full_text, flags=re.MULTILINE))
     spans: dict[str, tuple[int, int]] = {}
     for idx, m in enumerate(matches):
@@ -175,10 +193,12 @@ def _policy_spans(full_text: str) -> dict[str, tuple[int, int]]:
 def _fixed_chunk_matches_policy(
     chunk: dict[str, Any], target_pid: str, spans: dict[str, tuple[int, int]]
 ) -> bool:
+    # Two character intervals overlap iff max(start1, start2) < min(end1, end2).
     p_start, p_end = spans[target_pid]
     return max(chunk["start"], p_start) < min(chunk["end"], p_end)
 
 
+# The 12 labelled in-scope questions and 3 out-of-scope questions from the project brief.
 IN_SCOPE_QUESTIONS: list[tuple[int, str, str]] = [
     (1, "My food reached after an hour, do I get anything for the wait?", "P01"),
     (2, "How long until the money is back in my bank account after cancelling?", "P02"),
@@ -227,12 +247,11 @@ def run_part_d() -> dict[str, Any]:
     fix_chunks = chunk_fixed_size(full_text, size=FIXED_CHUNK_SIZE)
     assert len(sec_chunks) == 12
 
-    # Embed both chunkers
     sec_embs = encode_texts([c["text"] for c in sec_chunks])
     fix_embs = encode_texts([c["text"] for c in fix_chunks])
     assert sec_embs.shape[1] == 384 and fix_embs.shape[1] == 384
 
-    # Verify cosine_sim vs sklearn on 24 vector pairs
+    # I verify my hand-written cosine_sim against scikit-learn across 24 vector pairs (tolerance < 1e-6).
     max_diff = 0.0
     pairs_checked = 0
     for i in range(len(sec_embs)):
@@ -245,7 +264,6 @@ def run_part_d() -> dict[str, Any]:
             pairs_checked += 1
     assert max_diff < 1e-6, f"cosine_sim diff too large: {max_diff}"
 
-    # Persist section store
     sec_store = build_and_save_store(STORE_PATH)
     fix_store = [
         {"id": c["id"], "policy_id": c["id"], "start": c["start"], "end": c["end"], "text": c["text"], "vector": vec.tolist()}
@@ -254,7 +272,7 @@ def run_part_d() -> dict[str, Any]:
     fix_lookup = {c["id"]: c for c in fix_chunks}
     spans = _policy_spans(full_text)
 
-    # Pick 3 fixed-size chunks that clearly start or end mid-word/mid-sentence
+    # I find 3 real fixed-size chunks that cut right through the middle of a word.
     mid_examples = []
     for c in fix_chunks:
         starts_mid = c["start"] > 0 and full_text[c["start"] - 1].isalnum() and full_text[c["start"]].isalnum()
@@ -270,7 +288,7 @@ def run_part_d() -> dict[str, Any]:
             if len(mid_examples) == 3:
                 break
 
-    # Evaluate 12 in-scope questions across all 3 methods
+    # I evaluate Hit@1 and Hit@3 for all three retrievers across the 12 labelled questions.
     eval_rows = []
     sec_h1 = sec_h3 = fix_h1 = fix_h3 = kw_h1 = kw_h3 = 0
     for qid, qtext, target_pid in IN_SCOPE_QUESTIONS:
@@ -305,7 +323,7 @@ def run_part_d() -> dict[str, Any]:
             }
         )
 
-    # Hallucination check on 12 in-scope + 3 out-of-scope
+    # I run the hallucination check using the exact same MIN_SCORE gate on all 15 questions.
     halluc_rows = []
     in_correct = 0
     in_refused = 0
@@ -350,7 +368,6 @@ def run_part_d() -> dict[str, Any]:
             }
         )
 
-    # Gap notes for kw failures vs sem successes
     gap_notes = []
     for r in eval_rows:
         if r["kw_fail_sem_ok"]:

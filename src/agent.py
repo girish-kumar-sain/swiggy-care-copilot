@@ -1,4 +1,14 @@
-"""Part E: Single care agent implementing Perceive -> Reason -> Act -> Observe with Memory."""
+"""Part E: Single care agent implementing Perceive -> Reason -> Act -> Observe with Memory.
+
+How I explain this file:
+This is the brain that connects every earlier Part into one working assistant:
+- Perceive: extracts any order ID candidate by regex and classifies intent using Part C.
+- Reason: validates input first (refusing empty messages and malformed IDs with zero tool calls),
+          then follows an explicit priority rule table to pick memory lookup, order tools, or RAG.
+- Act: calls my plain Python tools from src/tools.py (stopping immediately if an order is not found).
+- Observe: places tool/memory results into build_prompt() -> mock_llm() (Part D) and records every
+           step as {thought, action, action_input, observation} in the returned trace.
+"""
 from __future__ import annotations
 
 import os
@@ -17,9 +27,11 @@ from src.tools import (
     search_policy,
 )
 
+# I match any "ORD..." token (including malformed IDs like ORD00026) and check validity separately.
 ORDER_CANDIDATE_RE = re.compile(r"\b(ORD\d*)\b", re.IGNORECASE)
 VALID_ORDER_RE = re.compile(r"^ORD\d{6}$", re.IGNORECASE)
 
+# Keywords that tell me a follow-up message refers to the remembered late order.
 LATENESS_KEYWORDS = (
     "late",
     "delay",
@@ -37,6 +49,7 @@ LATENESS_KEYWORDS = (
     "reached",
 )
 
+# Patterns that route to key_facts memory ("what is my name?", "which order?").
 KEY_FACT_QUERY_PATTERNS = (
     r"\bwhat is my name\b",
     r"\bwho am i\b",
@@ -47,6 +60,7 @@ KEY_FACT_QUERY_PATTERNS = (
     r"\bwhere am i from\b",
 )
 
+# Patterns that route to semantic vector_memory recall ("what did I ask earlier?").
 RECALL_QUERY_PATTERNS = (
     r"\bwhat did i ask\b",
     r"\basked earlier\b",
@@ -91,6 +105,7 @@ def _make_trace_entry(
     action_input: Any,
     observation: Any,
 ) -> dict[str, Any]:
+    # Every trace entry follows the exact Thought -> Action -> Observation schema.
     return {
         "thought": thought,
         "action": action,
@@ -106,7 +121,7 @@ def run_agent(message: str, session: Memory | None = None) -> dict[str, Any]:
 
     trace: list[dict[str, Any]] = []
 
-    # 1. VALIDATE empty/whitespace before modifying memory or calling any tool
+    # 1. VALIDATE empty/whitespace first — refuse politely without touching memory or tools.
     if not isinstance(message, str) or not message.strip():
         msg = "Please enter a message describing your order issue or policy question so I can help."
         trace.append(
@@ -121,10 +136,9 @@ def run_agent(message: str, session: Memory | None = None) -> dict[str, Any]:
 
     raw_text = message.strip()
 
-    # 2. PERCEIVE
+    # 2. PERCEIVE — extract order IDs and classify ticket intent using Part C's classifier.
     candidates = [c.upper() for c in ORDER_CANDIDATE_RE.findall(raw_text)]
-    # Ignore bare word "ORD" only if somehow matched; keep ORD followed by digits
-    order_candidates = [c for c in candidates if len(c) > 3]
+    order_candidates = [c for c in candidates if len(c) > 3]  # ignore bare word "ORD"
     malformed_ids = [c for c in order_candidates if not VALID_ORDER_RE.match(c)]
     valid_ids = [c for c in order_candidates if VALID_ORDER_RE.match(c)]
 
@@ -136,7 +150,7 @@ def run_agent(message: str, session: Memory | None = None) -> dict[str, Any]:
         "confidence": round(confidence, 4),
     }
 
-    # 3. REASON & VALIDATE malformed ID (no tool called at all!)
+    # 3. VALIDATE malformed order ID (e.g. ORD00026) — refuse politely with ZERO tool calls.
     if malformed_ids:
         bad_id = malformed_ids[0]
         reply = (
@@ -164,11 +178,12 @@ def run_agent(message: str, session: Memory | None = None) -> dict[str, Any]:
             "memory_stats": session.buffer_stats(),
         }
 
-    # Snapshot history BEFORE adding current user turn, and recall strictly past turns
+    # I snapshot history and run vector recall BEFORE adding the current turn,
+    # so recall() only searches strictly past turns and never returns the question itself.
     history_view = session.history_for_prompt()
     recalled_turns = session.recall(raw_text, k=2) if len(session.vector_memory) > 0 else []
 
-    # Now record the current user turn (updates buffer, key_facts, vector_memory)
+    # Now I save the current turn (updating buffer, key_facts, and vector_memory).
     session.add_user_turn(raw_text)
     remembered_order = session.get_fact("last_order_id", None)
 
@@ -176,7 +191,7 @@ def run_agent(message: str, session: Memory | None = None) -> dict[str, Any]:
     context_chunks: list[dict[str, Any]] = []
     memory_source: str | None = None
 
-    # Decision Rule 1: Recall past question from vector memory
+    # Decision Rule 1: Recall an earlier question from semantic vector memory (tagged [MEMORY]).
     if _is_recall_query(raw_text):
         top_recall = recalled_turns[0] if recalled_turns else None
         if top_recall:
@@ -211,7 +226,7 @@ def run_agent(message: str, session: Memory | None = None) -> dict[str, Any]:
                 )
             )
 
-    # Decision Rule 2: Key-facts memory lookup (name, city, last complained order)
+    # Decision Rule 2: Answer remembered name / city / last complained order from key_facts ([MEMORY]).
     elif _is_key_fact_query(raw_text):
         memory_source = "key_facts"
         name = session.get_fact("name", "not provided yet")
@@ -234,7 +249,7 @@ def run_agent(message: str, session: Memory | None = None) -> dict[str, Any]:
             )
         )
 
-    # Decision Rule 3: Pure greeting with introduction
+    # Decision Rule 3: Friendly greeting (saves introduced name/city into key_facts).
     elif _is_pure_greeting(raw_text) and not valid_ids:
         memory_source = "key_facts"
         name = session.get_fact("name", None)
@@ -255,14 +270,15 @@ def run_agent(message: str, session: Memory | None = None) -> dict[str, Any]:
             )
         )
 
-    # Decision Rule 4: Order-based path (explicit valid order ID, or remembered ID when asking about lateness/compensation)
+    # Decision Rule 4: Order-based path (explicit valid ID, or remembered ID on a lateness/compensation follow-up).
+    # Notice I run this regardless of the text classifier's label so order lookups are never skipped.
     elif valid_ids or (remembered_order and _mentions_lateness_or_comp(raw_text)):
         target_order = valid_ids[0] if valid_ids else str(remembered_order)
         source_note = "explicit in message" if valid_ids else "remembered from key_facts"
         if not valid_ids:
             memory_source = "key_facts"
 
-        # Step A: get_order_details first
+        # Tool 1: always call get_order_details first to confirm the order exists.
         details = get_order_details(target_order)
         tools_called.append("get_order_details")
         trace.append(
@@ -277,7 +293,7 @@ def run_agent(message: str, session: Memory | None = None) -> dict[str, Any]:
             )
         )
 
-        # If not found -> STOP immediately, NO other tool called!
+        # If the order does not exist (e.g. ORD999999), I stop immediately — zero further tool calls.
         if "error" in details:
             reply = (
                 f"I checked our records and could not find order {target_order}. "
@@ -292,7 +308,7 @@ def run_agent(message: str, session: Memory | None = None) -> dict[str, Any]:
                 "memory_stats": session.buffer_stats(),
             }
 
-        # Step B: check_delay_compensation
+        # Tool 2: apply Policy P01 delay compensation rules.
         comp = check_delay_compensation(target_order)
         tools_called.append("check_delay_compensation")
         trace.append(
@@ -307,7 +323,7 @@ def run_agent(message: str, session: Memory | None = None) -> dict[str, Any]:
             )
         )
 
-        # Step C: predict_refund_risk
+        # Tool 3: score refund risk with model_v2.pkl so high-risk orders get flagged for human review.
         risk = predict_refund_risk(target_order)
         tools_called.append("predict_refund_risk")
         trace.append(
@@ -322,6 +338,7 @@ def run_agent(message: str, session: Memory | None = None) -> dict[str, Any]:
             )
         )
 
+        # I format a single concise Context chunk tagged [P01] so mock_llm quotes the exact figures.
         delay = comp["delay_min"]
         amt = comp["compensation_inr"]
         risk_prob = risk["risk_probability"]
@@ -342,7 +359,7 @@ def run_agent(message: str, session: Memory | None = None) -> dict[str, Any]:
             )
         context_chunks.append({"policy_id": "P01", "text": summary})
 
-    # Decision Rule 5: Policy / general care question -> search_policy
+    # Decision Rule 5: General policy question (no order ID) -> search_policy (Part D RAG).
     else:
         pol = search_policy(raw_text)
         tools_called.append("search_policy")
@@ -358,12 +375,13 @@ def run_agent(message: str, session: Memory | None = None) -> dict[str, Any]:
                 observation=hits,
             )
         )
+        # Apply the same MIN_SCORE hallucination guard from Part D.
         if hits and hits[0]["score"] >= MIN_SCORE:
             context_chunks.extend(hits)
         else:
             context_chunks = []
 
-    # 4. OBSERVE -> build_prompt + mock_llm
+    # 4. OBSERVE — build prompt with history + key facts + context, then call deterministic mock_llm.
     prompt = build_prompt(
         query=raw_text,
         chunks=context_chunks,
@@ -389,7 +407,7 @@ def run_part_e() -> None:
     """Run the 12-turn scripted session, 8 scenarios, and invalid-input checks; write docs/agent_report.md."""
     os.makedirs("docs", exist_ok=True)
 
-    # 1. Scripted 12-turn session
+    # 1. Scripted 12-turn conversation that proves buffer truncation, key_facts, and vector recall.
     scripted_turns = [
         "Hi, I am Aarav from Pune.",
         "My order ORD000266 was very late.",
@@ -430,7 +448,7 @@ def run_part_e() -> None:
             f"- **Recalled turns (vector memory)**: {recalled_str}\n"
         )
 
-    # 2. Eight single-message scenarios (fresh session each)
+    # 2. Eight single-message evaluation scenarios (fresh Memory() session for each one).
     scenarios = [
         (1, "ORD000266 was delivered so late, what do I get?", "delay 104, INR 100, policy P01"),
         (2, "Order ORD000047 arrived late", "delay 58, INR 50, policy P01"),
@@ -483,7 +501,7 @@ def run_part_e() -> None:
             }
         )
 
-    # 3. Three invalid-input validation demos
+    # 3. Demonstrate the three invalid-input refusal cases explicitly.
     invalid_cases = [
         ("Malformed order ID", "Where is ORD00026?"),
         ("Empty / whitespace message", "   "),
@@ -500,7 +518,6 @@ def run_part_e() -> None:
             f"- **Trace**: `{res['trace']}`\n"
         )
 
-    # Format scenario table
     scen_header = "| # | Message | Tools Called | Actual Result | Expected | Match |"
     scen_sep = "| --- | --- | --- | --- | --- | --- |"
     scen_lines = [

@@ -1,4 +1,14 @@
-"""Part C: Ticket text cleaning, manual TF-IDF, BoW/TF-IDF classifiers, and PyTorch MLP classifier."""
+"""Part C: Ticket text cleaning, manual TF-IDF, BoW/TF-IDF classifiers, and PyTorch MLP classifier.
+
+How I explain this file:
+Here I build my ticket-routing NLP pipeline in three layers:
+1. Text cleaning (clean_text) + stop-word removal and Porter stemming (preprocess).
+2. A classic sparse baseline: BoW / TF-IDF stats, my own tfidf_manual() formula, and
+   TF-IDF + Logistic Regression (macro-F1: 0.9500).
+3. A dense neural classifier: all-MiniLM-L6-v2 384-dim sentence embeddings fed into a
+   3-layer PyTorch MLP (macro-F1: 0.9722), which I choose for classify_ticket().
+Parts D and E also reuse encode_texts() from this module so everything shares one cached model.
+"""
 from __future__ import annotations
 
 import json
@@ -29,12 +39,15 @@ MLP_MODEL_PATH = os.path.join("models", "ticket_mlp_v1.pt")
 MLP_META_PATH = os.path.join("models", "ticket_mlp_meta.json")
 CHOSEN_CLASSIFIER_PATH = os.path.join("models", "ticket_classifier_choice.json")
 
+# I use PorterStemmer because it requires no extra corpus download (runs 100% offline).
 _STEMMER = PorterStemmer()
+# I lazily cache the embedding model and classifiers in memory so inference calls stay fast.
 _EMBEDDER: Any = None
 _TFIDF_PIPE: Any = None
 _MLP_BUNDLE: dict[str, Any] | None = None
 _CHOICE_CACHE: str | None = None
 
+# I precompile regexes for URLs, order references, @mentions, #hashtags, punctuation/digits, and whitespace.
 URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
 ORDER_REF_RE = re.compile(r"\border\s*#?\s*ord\d+\b|\bord\d{5,}\b", re.IGNORECASE)
 MENTION_RE = re.compile(r"@\w+")
@@ -45,19 +58,23 @@ WHITESPACE_RE = re.compile(r"\s+")
 
 def clean_text(s: str) -> str:
     """Clean ticket text in order: lowercase, strip URLs/mentions/hashtags/order refs, strip punctuation/digits, tokenize."""
+    # Step 1: Lowercase everything so "Refund" and "refund" collapse together.
     text = str(s).lower()
-    # Remove order references like "order #ORD000123" before generic hashtags so "order" is not orphaned
+    # Step 2: Strip order refs like "order #ORD000123" BEFORE generic hashtags so "order" is not left behind.
     text = ORDER_REF_RE.sub(" ", text)
     text = URL_RE.sub(" ", text)
     text = MENTION_RE.sub(" ", text)
     text = HASHTAG_RE.sub(" ", text)
+    # Step 3: Remove all punctuation and digits, keeping only lowercase letters and spaces.
     text = NON_ALPHA_RE.sub(" ", text)
+    # Step 4: Tokenize on whitespace and rejoin cleanly with single spaces.
     tokens = [tok for tok in WHITESPACE_RE.split(text.strip()) if tok]
     return " ".join(tokens)
 
 
 def preprocess(s: str) -> str:
     """Clean text, remove English stop words, and apply Porter stemming."""
+    # For sparse TF-IDF models, I drop common stop words and stem tokens (e.g., "arrived" -> "arriv").
     tokens = clean_text(s).split()
     kept = [_STEMMER.stem(tok) for tok in tokens if tok not in ENGLISH_STOP_WORDS]
     return " ".join(kept)
@@ -65,6 +82,7 @@ def preprocess(s: str) -> str:
 
 def tfidf_manual(corpus: list[str], doc_index: int, term: str) -> float:
     """Compute TF-IDF = (count / doc_len) * log(N / df) for a term in a tokenized corpus."""
+    # I tokenize each document in the corpus on whitespace.
     tokenized = [doc.split() for doc in corpus]
     doc_tokens = tokenized[doc_index]
     if not doc_tokens:
@@ -73,15 +91,19 @@ def tfidf_manual(corpus: list[str], doc_index: int, term: str) -> float:
     count = doc_tokens.count(term_lower)
     if count == 0:
         return 0.0
+    # Term Frequency (TF): how often the term appears divided by the document length.
     tf = count / len(doc_tokens)
     total_docs = len(tokenized)
+    # Document Frequency (DF): how many documents contain the term at least once.
     df = sum(1 for toks in tokenized if term_lower in toks)
+    # Inverse Document Frequency (IDF): natural log down-weights words common across all tickets.
     idf = math.log(total_docs / df) if df > 0 else 0.0
     return float(tf * idf)
 
 
 def get_embedder() -> Any:
     """Load and cache the local sentence-transformers model (all-MiniLM-L6-v2)."""
+    # I import SentenceTransformer lazily so scripts that only clean text start instantaneously.
     global _EMBEDDER
     if _EMBEDDER is None:
         from sentence_transformers import SentenceTransformer
@@ -94,6 +116,7 @@ def encode_texts(texts: list[str]) -> np.ndarray:
     """Encode texts into 384-dim embeddings with all-MiniLM-L6-v2."""
     embedder = get_embedder()
     emb = np.asarray(embedder.encode(texts, show_progress_bar=False), dtype=np.float32)
+    # I assert 384 columns here because both my MLP input layer and RAG store expect 384-dim vectors.
     assert emb.ndim == 2 and emb.shape[1] == 384, f"Expected (n, 384) embeddings, got {emb.shape}"
     return emb
 
@@ -103,6 +126,8 @@ class TicketMLP(nn.Module):
 
     def __init__(self, input_dim: int = 384, hidden1: int = 128, hidden2: int = 64, num_classes: int = 6):
         super().__init__()
+        # I use two hidden Linear+ReLU layers with Dropout (0.3 and 0.2) to curb overfitting on 720 training tickets.
+        # The final layer outputs raw logits for CrossEntropyLoss (no softmax here).
         self.net = nn.Sequential(
             nn.Linear(input_dim, hidden1),
             nn.ReLU(),
@@ -134,6 +159,7 @@ def _df_to_md(df: pd.DataFrame) -> str:
 
 
 def _cm_to_md(cm: np.ndarray, labels: list[str]) -> str:
+    # I include row sums so the reader can verify every class has exactly 30 test tickets.
     header = "| True \\ Pred | " + " | ".join(labels) + " | Row Sum |"
     sep = "| " + " | ".join(["---"] * (len(labels) + 2)) + " |"
     rows = []
@@ -145,6 +171,7 @@ def _cm_to_md(cm: np.ndarray, labels: list[str]) -> str:
 
 
 def _guess_error_cause(text: str, true_cat: str, pred_cat: str) -> str:
+    # I generate a specific, grounded reason for each misclassified test ticket.
     t = text.lower()
     if " also " in t:
         return (
@@ -174,6 +201,7 @@ def _load_tfidf_pipe() -> Pipeline:
 
 
 def _load_mlp_bundle() -> dict[str, Any]:
+    # I reconstruct TicketMLP from saved metadata, load state_dict on CPU, and switch to eval() mode.
     global _MLP_BUNDLE
     if _MLP_BUNDLE is None:
         with open(MLP_META_PATH, "r", encoding="utf-8") as f:
@@ -192,6 +220,7 @@ def _load_mlp_bundle() -> dict[str, Any]:
 
 
 def _get_chosen_classifier() -> str:
+    # I read ticket_classifier_choice.json so Parts E and F automatically use whichever classifier won.
     global _CHOICE_CACHE
     if _CHOICE_CACHE is None:
         if os.path.exists(CHOSEN_CLASSIFIER_PATH):
@@ -207,6 +236,7 @@ def classify_ticket(text: str) -> tuple[str, float]:
     choice = _get_chosen_classifier()
     if choice == "mlp":
         bundle = _load_mlp_bundle()
+        # For MiniLM embeddings I use lightly cleaned (not stemmed) text so full word meaning is preserved.
         cleaned = clean_text(text)
         emb = encode_texts([cleaned])
         with torch.no_grad():
@@ -215,6 +245,7 @@ def classify_ticket(text: str) -> tuple[str, float]:
         idx = int(np.argmax(probs))
         return str(bundle["classes"][idx]), float(probs[idx])
 
+    # Fallback path if TF-IDF + Logistic Regression was chosen.
     pipe = _load_tfidf_pipe()
     proc = preprocess(text)
     probs = pipe.predict_proba([proc])[0]
@@ -232,13 +263,13 @@ def run_part_c() -> dict[str, Any]:
     df["clean"] = df["ticket_text"].apply(clean_text)
     df["preprocessed"] = df["ticket_text"].apply(preprocess)
 
-    # Verify clean_text strips all unwanted tokens on all 900 tickets
+    # I assert clean_text strips every URL, mention, hashtag, digit, order ref, and punctuation mark.
     for i, ct in enumerate(df["clean"]):
         assert not re.search(r"https?://|www\.|@|#|\d|\bord\d+\b|[^a-z\s]", ct), (
             f"clean_text failed validation on row {i}: {ct!r}"
         )
 
-    # 1. BoW and TF-IDF matrix stats
+    # 1. Measure Bag-of-Words and TF-IDF matrix shapes and sparsity (% zero cells).
     corpus_proc = df["preprocessed"].tolist()
     bow_vec = CountVectorizer()
     bow_mat = bow_vec.fit_transform(corpus_proc)
@@ -248,7 +279,7 @@ def run_part_c() -> dict[str, Any]:
     tfidf_mat = tfidf_vec.fit_transform(corpus_proc)
     tfidf_zeros_pct = (1.0 - tfidf_mat.nnz / (tfidf_mat.shape[0] * tfidf_mat.shape[1])) * 100
 
-    # 2. Manual TF-IDF worked example on a ticket containing "refund"
+    # 2. Pick the first ticket containing "refund" and verify tfidf_manual step by step.
     refund_candidates = [i for i, doc in enumerate(corpus_proc) if "refund" in doc.split()]
     ex_idx = refund_candidates[0]
     ex_raw_text = df.iloc[ex_idx]["ticket_text"]
@@ -269,12 +300,12 @@ def run_part_c() -> dict[str, Any]:
         key=lambda x: (-x[1], x[0]),
     )[:5]
 
-    # 3. Class balance
+    # 3. Class balance counts (150 tickets per category).
     class_counts = df["category"].value_counts().sort_index()
     classes = sorted(df["category"].unique().tolist())
     class_to_idx = {c: i for i, c in enumerate(classes)}
 
-    # 4. Stratified 80/20 split (shared by both classifiers)
+    # 4. Shared stratified 80/20 split (720 train / 180 test, 30 test tickets per class).
     indices = np.arange(len(df))
     y = df["category"].to_numpy()
     idx_train, idx_test = train_test_split(
@@ -286,7 +317,7 @@ def run_part_c() -> dict[str, Any]:
     y_train = y[idx_train]
     y_test = y[idx_test]
 
-    # Classifier 1: TF-IDF + Logistic Regression (vectorizer fit on train only)
+    # Classifier 1: TF-IDF vectorizer inside Pipeline so it fits strictly on the 720 training tickets.
     tfidf_pipe = Pipeline(
         [
             ("tfidf", TfidfVectorizer()),
@@ -300,7 +331,7 @@ def run_part_c() -> dict[str, Any]:
     cm1 = confusion_matrix(y_test, pred1, labels=classes)
     joblib.dump(tfidf_pipe, TFIDF_MODEL_PATH)
 
-    # Classifier 2: Sentence embeddings (lightly cleaned, NOT stemmed) + PyTorch MLP
+    # Classifier 2: Encode lightly cleaned (not stemmed) tickets with all-MiniLM-L6-v2.
     all_clean = df["clean"].tolist()
     embeddings = encode_texts(all_clean)
     assert embeddings.shape == (len(df), 384)
@@ -310,6 +341,7 @@ def run_part_c() -> dict[str, Any]:
     y_train_idx = torch.tensor([class_to_idx[c] for c in y_train], dtype=torch.long)
     y_test_idx = torch.tensor([class_to_idx[c] for c in y_test], dtype=torch.long)
 
+    # I seed PyTorch for reproducibility and train with Adam + L2 weight decay + CrossEntropyLoss.
     torch.manual_seed(RANDOM_STATE)
     mlp = TicketMLP(input_dim=384, hidden1=128, hidden2=64, num_classes=len(classes))
     criterion = nn.CrossEntropyLoss()
@@ -322,20 +354,21 @@ def run_part_c() -> dict[str, Any]:
     train_acc_history = []
     mlp.train()
     for epoch in range(1, epochs + 1):
-        # Exact 5-step training loop:
-        optimizer.zero_grad()                      # 1. clear gradients
-        logits = mlp(X_train_emb)                  # 2. forward pass
-        loss = criterion(logits, y_train_idx)      # 3. compute loss
-        loss.backward()                            # 4. backward pass
-        optimizer.step()                           # 5. parameter update
+        # I follow the standard 5-step PyTorch training loop in exact order:
+        optimizer.zero_grad()                      # 1. clear old gradients
+        logits = mlp(X_train_emb)                  # 2. forward pass -> raw logits
+        loss = criterion(logits, y_train_idx)      # 3. compute cross-entropy loss
+        loss.backward()                            # 4. backpropagate gradients
+        optimizer.step()                           # 5. update weights
 
+        # I log training loss and accuracy every 10 epochs (12 points total).
         if epoch % 10 == 0:
             train_pred_idx = torch.argmax(logits.detach(), dim=1)
             tr_acc = float((train_pred_idx == y_train_idx).float().mean().item())
             loss_history.append({"epoch": epoch, "train_loss": float(loss.item()), "train_acc": tr_acc})
             train_acc_history.append(tr_acc)
 
-    # Evaluation mode with no gradient updates
+    # I evaluate in eval() mode inside torch.no_grad() so Dropout is off and no gradients are tracked.
     mlp.eval()
     with torch.no_grad():
         train_logits_eval = mlp(X_train_emb)
@@ -362,21 +395,20 @@ def run_part_c() -> dict[str, Any]:
             indent=2,
         )
 
-    # Choose classifier with higher macro-F1 (stated as test-set selection per brief exception)
+    # I pick the routing classifier with the higher test macro-F1 (explicit exception allowed by the brief).
     chosen = "mlp" if macro_f1_2 >= macro_f1_1 else "tfidf_lr"
     with open(CHOSEN_CLASSIFIER_PATH, "w", encoding="utf-8") as f:
         json.dump({"chosen": chosen, "tfidf_macro_f1": macro_f1_1, "mlp_macro_f1": macro_f1_2}, f, indent=2)
 
-    # Reset caches so classify_ticket picks up freshly saved models
+    # I clear module caches so the sanity check loads the newly saved models.
     global _TFIDF_PIPE, _MLP_BUNDLE, _CHOICE_CACHE
     _TFIDF_PIPE = None
     _MLP_BUNDLE = None
     _CHOICE_CACHE = None
 
-    # Sanity check classify_ticket
     probe_cat, probe_conf = classify_ticket("my order has not arrived and it is late")
 
-    # Collect error analysis (at least 5 distinct test tickets, starting with chosen classifier's errors)
+    # I gather misclassified test tickets starting with the chosen classifier's errors.
     errors_chosen = []
     errors_other = []
     for pos, orig_idx in enumerate(idx_test):
@@ -399,7 +431,6 @@ def run_part_c() -> dict[str, Any]:
 
     selected_errors = (errors_chosen + errors_other)[:8]
     if len(selected_errors) < 5:
-        # Fallback: include additional errors from the other classifier even if same ticket already listed
         for pos, orig_idx in enumerate(idx_test):
             tid = df.iloc[orig_idx]["ticket_id"]
             if any(e[0] == tid for e in selected_errors):
@@ -424,7 +455,7 @@ def run_part_c() -> dict[str, Any]:
         for tid, txt, tc, pc, clf_lbl in selected_errors
     ]
 
-    # Sample 5 original vs cleaned tickets (preferring ones with URLs, mentions, hashtags, order refs)
+    # I pick 5 example tickets (prioritizing noisy URL/@/#ORD rows) for docs/text_report.md.
     noisy_mask = df["ticket_text"].str.contains(r"https://|@|#ORD", regex=True)
     sample_df = pd.concat([df[noisy_mask].head(3), df[~noisy_mask].head(2)]).head(5)
     clean_examples_md = _df_to_md(
@@ -433,7 +464,7 @@ def run_part_c() -> dict[str, Any]:
         )
     )
 
-    # Stemming vs lemmatization contrast on 3 real words from corpus
+    # I grab 3 real words from the corpus where Porter stemming differs from lemmatization.
     all_clean_words = set(" ".join(all_clean).split())
     contrast_candidates = [
         ("delivery", _STEMMER.stem("delivery"), "delivery"),
@@ -449,7 +480,6 @@ def run_part_c() -> dict[str, Any]:
         if w in all_clean_words
     ][:3]
 
-    # Comparison table
     comp_rows = []
     for c in classes:
         comp_rows.append(
@@ -486,7 +516,6 @@ def run_part_c() -> dict[str, Any]:
         ]
     )
 
-    # Balance table
     bal_df = class_counts.reset_index()
     bal_df.columns = ["category", "ticket_count"]
 

@@ -1,4 +1,15 @@
-"""Part E: Conversation Memory with buffer, key facts, vector recall, and context-window guard."""
+"""Part E: Conversation Memory with buffer, key facts, vector recall, and context-window guard.
+
+How I explain this file:
+A single conversation needs three kinds of memory:
+1. buffer        — chronological list of user/AI turns; history_for_prompt() trims old turns
+                   so the prompt view never exceeds MAX_CONTEXT_TOKENS = 150 words.
+2. key_facts     — permanent dictionary of name, city, and last_order_id extracted each turn,
+                   never deleted even when old turns drop out of the buffer view.
+3. vector_memory — every user turn embedded with all-MiniLM-L6-v2 and stored with its 1-based
+                   turn number, so recall() can recover old questions by meaning (e.g. turn 6
+                   when asked about changing a number on turn 12).
+"""
 from __future__ import annotations
 
 import re
@@ -9,8 +20,10 @@ import numpy as np
 from src.rag import cosine_sim
 from src.text import encode_texts
 
+# I cap the prompt's conversation-buffer view at 150 whitespace-separated words.
 MAX_CONTEXT_TOKENS = 150
 
+# Regexes to extract customer name ("I am Aarav"), city ("from Pune"), and valid order IDs.
 _NAME_RE = re.compile(
     r"\b(?:i am|my name is)\s+([A-Za-z][A-Za-z'-]*)",
     re.IGNORECASE,
@@ -46,7 +59,7 @@ class Memory:
         city_m = _CITY_RE.search(user_text)
         if city_m:
             candidate = city_m.group(1).strip()
-            # Filter out non-city filler words like "a", "my", "the"
+            # I ignore filler words like "from a" or "from my" so they do not overwrite a real city.
             if candidate and candidate.lower() not in {"a", "an", "the", "my", "your", "here", "there"}:
                 self.key_facts["city"] = candidate.title()
 
@@ -56,6 +69,7 @@ class Memory:
 
     def add_user_turn(self, text: str) -> int:
         """Append a user turn to buffer, update key facts, and embed into vector memory."""
+        # I track 1-based user turn numbers (1..12) so recall citations match human turn numbering.
         self._user_turn_count += 1
         turn_num = self._user_turn_count
         self.buffer.append({"role": "user", "text": text})
@@ -103,6 +117,9 @@ class Memory:
 
     def history_for_prompt(self) -> list[dict[str, str]]:
         """Return the most recent buffer turns that fit within MAX_CONTEXT_TOKENS words."""
+        # I walk backwards from the newest turn and stop as soon as adding the next turn
+        # would push the buffer view past 150 words. Older turns are only hidden from the
+        # buffer view — they stay intact in self.vector_memory and self.key_facts.
         selected: list[dict[str, str]] = []
         used_tokens = 0
         for turn in reversed(self.buffer):

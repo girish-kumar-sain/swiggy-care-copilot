@@ -1,4 +1,14 @@
-"""Part F: FastAPI serving layer for Swiggy Care Copilot (localhost only)."""
+"""Part F: FastAPI serving layer for Swiggy Care Copilot (localhost only).
+
+How I explain this file:
+This is the thin web layer that exposes my whole copilot on localhost:8000:
+- GET  /             -> serves my styled local web UI (static/index.html)
+- GET  /health       -> returns API health, active model version (v2), and RISK_THRESHOLD (0.2)
+- POST /predict-risk -> validates an order via Pydantic and scores refund risk with predict_one()
+- POST /triage       -> classifies incoming ticket text into 1 of 6 queues via classify_ticket()
+- POST /ask          -> runs my care agent with one persistent Memory instance per session_id
+Invalid payloads are rejected cleanly with HTTP 422 instead of crashing the server.
+"""
 from __future__ import annotations
 
 from typing import Any
@@ -12,6 +22,7 @@ from src.memory import Memory
 from src.predict import RISK_THRESHOLD, predict_one
 from src.text import classify_ticket
 
+# I serve the tuned XGBoost champion (models/model_v2.pkl).
 MODEL_VERSION = "v2"
 
 app = FastAPI(
@@ -20,9 +31,12 @@ app = FastAPI(
     version="1.0.0",
 )
 
-# One Memory instance per session_id
+# I keep an in-memory dictionary mapping each session_id to its own Memory object
+# so separate users/conversations never mix buffer, key_facts, or vector recall.
 SESSIONS: dict[str, Memory] = {}
 
+
+# --- Pydantic request & response schemas (automatic validation -> HTTP 422 on bad input) ---
 
 class PredictRiskRequest(BaseModel):
     """Cleaned-order fields required by predict_one (all except refund_requested)."""
@@ -47,6 +61,7 @@ class PredictRiskRequest(BaseModel):
     customer_tenure_days: int = Field(..., ge=0)
     orders_last_90d: int = Field(..., ge=0)
     avg_order_value_inr: float = Field(..., gt=0)
+    # Optional: if omitted, src/predict.py computes it from the training IQR fences in model_meta.json.
     is_high_value_order: bool | None = None
 
 
@@ -79,6 +94,8 @@ class AskResponse(BaseModel):
     tools_called: list[str]
 
 
+# --- API Endpoints ---
+
 @app.get("/", include_in_schema=False)
 def root_ui() -> FileResponse:
     """Serve the interactive local web UI for Swiggy Care Copilot."""
@@ -99,6 +116,7 @@ def health() -> dict[str, Any]:
 def predict_risk_endpoint(payload: PredictRiskRequest) -> PredictRiskResponse:
     """Score a single cleaned order for refund risk using the active model."""
     order_dict = payload.model_dump()
+    # If the caller leaves is_high_value_order as None, I pop it so predict_one fills it from model_meta.json.
     if order_dict.get("is_high_value_order") is None:
         order_dict.pop("is_high_value_order", None)
     try:
@@ -119,6 +137,7 @@ def predict_risk_endpoint(payload: PredictRiskRequest) -> PredictRiskResponse:
 def triage_endpoint(payload: TriageRequest) -> TriageResponse:
     """Classify an incoming care ticket into one of six support queues."""
     text = payload.ticket_text.strip()
+    # Even if length >= 3, whitespace-only strings (e.g. "   ") are rejected with HTTP 422.
     if not text:
         raise HTTPException(status_code=422, detail="ticket_text must not be empty or whitespace.")
     category, confidence = classify_ticket(text)
@@ -135,6 +154,7 @@ def ask_endpoint(payload: AskRequest) -> AskResponse:
     if not sid:
         raise HTTPException(status_code=422, detail="session_id must not be empty or whitespace.")
 
+    # I lazily create a fresh Memory instance the first time a session_id connects.
     if sid not in SESSIONS:
         SESSIONS[sid] = Memory()
 
