@@ -1,0 +1,13 @@
+{
+  "input_dim": 384,
+  "hidden1": 128,
+  "hidden2": 64,
+  "classes": [
+    "app_or_account",
+    "food_quality",
+    "late_delivery",
+    "payment_failure",
+    "refund_status",
+    "wrong_or_missing_item"
+  ]
+}
